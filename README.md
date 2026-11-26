@@ -12,7 +12,9 @@ Flask + SQLite + NumPy 单体应用，Docker Compose 一键启动，附跨段样
   **平均带内均方值**（附 RMS、逐窗明细、多时段对照表、覆盖时间线）；
 - 无有效窗时结果明确标 **缺测**；
 - 段增 / 换 / 撤时，**只重算与该段旧范围、新范围各自相交的窗的并集**，
-  变残缺的窗立即从谱表撤下；段与窗谱在**同一事务**提交，任何失败整体回滚、旧状态不变；
+  变残缺的窗立即从谱表撤下；段与窗谱在**同一个 `BEGIN IMMEDIATE` 事务**提交，
+  定位 / 重叠校验 / 写入 / 重算都在写锁内按本笔生效前的最新库内状态办理，
+  任何失败整体回滚、旧状态不变；
 - 能量查询**只读取 `window_spectrum` 谱表**，不回读段内原始采样
   （有 SQLite authorizer 测试强制验证）。
 
@@ -58,8 +60,9 @@ python3 -m pip install pytest
 PYTHONPATH=. python3 -m pytest
 ```
 
-当前 **42 个测试全部通过**，覆盖窗格边界、谱公式、重叠拒收、跨段数值、
-增量范围、撤段、事务回滚、「查询不读 segment 表」与全部主要 API。
+当前 **56 个测试全部通过**，覆盖窗格边界、谱公式、重叠拒收、跨段数值、
+增量范围、撤段、事务回滚、「查询不读 segment 表」、并发换报 / 撤段交错的
+确定性编排与压力一致性（`tests/test_concurrency.py`），以及全部主要 API。
 
 ---
 
@@ -195,9 +198,15 @@ window_spectrum(window_start INTEGER PRIMARY KEY,   -- 必为 128 的倍数
 2. **只动该动的窗**：换报计算「旧范围相交窗 ∪ 新范围相交窗」，
    两段相距很远时取并集而**不是包围盒**（有测试断言中间窗不被触及、
    未触及窗的 `updated_at` 原样不变）。
-3. **事务原子性**：段 INSERT/UPDATE/DELETE 与所有窗谱 upsert/delete
-   都在同一个 `with conn:` 事务里；谱计算注入异常的测试证明段插入会回滚、
-   旧谱 BLOB 不变。
+3. **事务原子性与并发定位**：所有写操作经 `db.immediate_transaction()`
+   先执行 `BEGIN IMMEDIATE` 再读库内状态——按段号换 / 撤时，旧范围取锁内
+   读到的**该段当时实际范围**；按起点换报在同一事务内
+   `SELECT ... WHERE start_sample=?`，**只认办理时仍位于该起点的段**，
+   段已被并发移走 / 撤下则 404，不会把段写回旧起点。后拿到写锁的一笔
+   一定看到前一笔已提交的结果，因此不会再用事务外的陈旧旧范围漏掉
+   先入库新位置的窗谱。段 INSERT/UPDATE/DELETE 与所有窗谱 upsert/delete
+   都在这同一个事务里；谱计算注入异常的测试证明段插入会回滚、
+   旧谱 BLOB 不变。锁等待超过 `busy_timeout` 时 API 返回可重试的 503。
 4. **查询不重读采样**：`query_band_energy()` 的 SQL 只出现
    `window_spectrum`；测试给连接装上 SQLite authorizer，
    一旦读取 `segment` 表立即 `SQLITE_DENY`，查询仍正确通过。
@@ -221,7 +230,7 @@ window_spectrum(window_start INTEGER PRIMARY KEY,   -- 必为 128 的倍数
 │   ├── templates/index.html
 │   └── static/{style.css,app.js}
 ├── samples/               # 跨段 CSV + 生成脚本 + 说明
-├── tests/                 # 42 个 pytest 用例
+├── tests/                 # 56 个 pytest 用例（含并发交错回归）
 ├── wsgi.py                # gunicorn wsgi:app
 ├── Dockerfile
 ├── docker-compose.yml
@@ -249,6 +258,38 @@ window_spectrum(window_start INTEGER PRIMARY KEY,   -- 必为 128 的倍数
   （段表 3 行、有效/残缺窗 5/3、查询数值、缺测徽标、频带切换、
   时间线点窗、对照表加行、换报弹层开关）。
 - `node --check app/static/app.js` 通过。
+
+### 8.1 并发换报 / 撤段修复后的复测（本次）
+
+先写确定性脚本在旧代码上复现了两处故障：两笔按 id 换报在任何写事务之前
+读到同一旧范围后，先提交者的新位置残留孤儿谱
+（如段最终在 2048，谱表却残留 `4096/4224/4352`）；按旧起点换报在事务外
+定位，会把已搬到 500 的段写回 0。修复后：
+
+- `python3 -m pytest`：**56 passed**（原 42 个全过 +
+  `tests/test_concurrency.py` 14 个：陈旧起点 404、外部持锁编排的
+  换报↔换报 / 换报↔撤段两种先后交错、并发重叠恰一个 409、
+  6 线程换报与 5 线程换 / 撤 / 按起点混合压力后的全量谱表核对、
+  写事务未提交时能量查询亚毫秒读到已提交谱、两个 HTTP 404 用例）。
+- 另跑仓库外的编排 / 压力脚本约 **298 项一致性断言全过**：
+  用单一读快照核对“段不重叠 + `window_spectrum` 恰为当前采样能拼出的
+  全部完整窗且 BLOB 数值一致”，压力期间的每个活快照也都自洽。
+- 用 Dockerfile 中等价的 gunicorn 命令
+  （`--workers 1 --threads 4`）实跑，HTTP 脚本 **13/13 通过**：
+  示例数值、重叠 409（毫秒级）、移走后按旧起点 404 且段不被搬回、
+  撤后换报 404、4 写线程压测下所有按 id 换报均 200 且能量查询
+  `max < 2 s`（DB 层实测读不阻塞，见下）、按起点 / 搬家混合只出现
+  `200/404/409`；压测后直接核对 gunicorn 正在使用的库，完全自洽。
+- jsdom 对接真实 gunicorn：主流程 **15/15**（段表 / 时间线 /
+  `2.000000` / 网页撤段 / 撤后跨段区间变缺测 / 弹层换报并改起点 2600 /
+  能量复查 / 对照表 / 无脚本错误）；陈旧按钮 404 重同步 **9/9**
+  （后台先删段，页面陈旧的撤段 / 换报操作弹提示并自动刷新，不留僵死 UI）。
+- “查询不等重算”的实测：另一连接持有 `BEGIN IMMEDIATE` 且未提交
+  `UPDATE segment` + `DELETE window_spectrum` 时，新连接的能量查询
+  约 **0.3 ms** 返回上一笔已提交的 3 个窗 / `avg=2.0`（WAL 读写互不阻塞）。
+  HTTP 压测中观察到的数十至数百 ms 主要是沙箱文件系统 fsync 与
+  gunicorn 4 线程被忙写循环占满导致的排队，不是 SQLite 读等待；
+  真实“两名记录员”低频写入下线程余量充足。
 
 ## 9. 还没做完 / 已知边界
 

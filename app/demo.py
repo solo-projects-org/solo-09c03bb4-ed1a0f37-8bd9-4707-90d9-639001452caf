@@ -17,6 +17,7 @@ import os
 import sqlite3
 
 from .csvio import parse_single_column_csv
+from .db import immediate_transaction
 from .services import (
     ConflictError,
     ValidationError,
@@ -66,16 +67,18 @@ def load_demo(
             raise ValidationError(f"示例文件 {spec['file']} 解析失败：{exc}") from exc
         parsed.append({**spec, "samples": samples})
 
-    existing = conn.execute("SELECT COUNT(*) AS c FROM segment").fetchone()["c"]
-    if existing and not reset:
-        raise ConflictError(
-            "数据库中已有采样段；如需用跨段示例替换全部数据，请带 reset=1",
-            details={"existing_segments": existing},
-        )
-
-    # 段写入 + 全范围窗索引放在同一个事务里：示例要么整体生效，要么照旧。
+    # 占用检查 + 段写入 + 全范围窗索引放在同一个 IMMEDIATE 事务里：
+    # 与并发换报 / 撤段串行，示例要么整体生效，要么照旧；无 reset 时的 409
+    # 也以锁内读到的段数为准。
     segments = []
-    with conn:
+    with immediate_transaction(conn):
+        existing = conn.execute("SELECT COUNT(*) AS c FROM segment").fetchone()["c"]
+        if existing and not reset:
+            raise ConflictError(
+                "数据库中已有采样段；如需用跨段示例替换全部数据，请带 reset=1",
+                details={"existing_segments": existing},
+            )
+
         if reset and existing:
             conn.execute("DELETE FROM window_spectrum")
             conn.execute("DELETE FROM segment")

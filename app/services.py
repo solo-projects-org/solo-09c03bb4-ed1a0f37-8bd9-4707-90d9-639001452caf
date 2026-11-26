@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 import numpy as np
 
 from . import dsp
+from .db import immediate_transaction
 
 
 class ServiceError(Exception):
@@ -137,6 +138,13 @@ def _validate_start(start: int) -> int:
     if start < 0:
         raise ValidationError("起始样点不能为负数")
     return start
+
+
+def _as_nonempty_1d(samples) -> np.ndarray:
+    arr = np.asarray(samples, dtype=np.float64)
+    if arr.ndim != 1 or arr.size == 0:
+        raise ValidationError("采样数据必须是非空一维数组")
+    return arr
 
 
 # --------------------------------------------------------------------------- #
@@ -282,13 +290,12 @@ def create_segment(
     source_file: str | None = None,
 ) -> tuple[dict, ReindexReport]:
     start = _validate_start(start_sample)
-    samples = np.asarray(samples, dtype=np.float64)
-    if samples.ndim != 1 or samples.size == 0:
-        raise ValidationError("采样数据必须是非空一维数组")
+    samples = _as_nonempty_1d(samples)
     n = int(samples.size)
 
-    # with conn: 正常退出提交，异常回滚 —— 段与窗谱同生共死。
-    with conn:
+    # BEGIN IMMEDIATE 先串行化写者，再做重叠校验 / 插入 / 窗谱重算：
+    # 段与窗谱同生共死，并发上传也不会双双通过重叠校验。
+    with immediate_transaction(conn):
         _raise_if_overlap(conn, start, n, exclude_id=None)
         ts = now_iso()
         cur = conn.execute(
@@ -320,6 +327,66 @@ def find_segment_by_start(conn: sqlite3.Connection, start_sample: int) -> sqlite
     ).fetchone()
 
 
+def _replace_segment_locked(
+    conn: sqlite3.Connection,
+    old: sqlite3.Row,
+    samples: np.ndarray,
+    *,
+    new_start: int,
+    name: str | None,
+    source_file: str | None,
+) -> tuple[dict, ReindexReport]:
+    """在已持有 IMMEDIATE 写事务的前提下执行换报。
+
+    旧范围只取自调用方在锁内读到的 ``old`` 行（即本笔生效前的库内实际范围），
+    绝不使用事务外猜测 / 定位时的起点来推算旧范围。
+    """
+    segment_id = int(old["id"])
+    old_start = int(old["start_sample"])
+    old_n = int(old["n_samples"])
+    old_range = (old_start, old_start + old_n)
+
+    new_n = int(samples.size)
+    _raise_if_overlap(conn, new_start, new_n, exclude_id=segment_id)
+    new_range = (new_start, new_start + new_n)
+
+    ts = now_iso()
+    new_name = name if name is not None else old["name"]
+    new_source = source_file if source_file is not None else old["source_file"]
+
+    cur = conn.execute(
+        """
+        UPDATE segment
+           SET start_sample = ?, n_samples = ?, name = ?, source_file = ?,
+               samples = ?, updated_at = ?
+         WHERE id = ?
+        """,
+        (
+            new_start,
+            new_n,
+            new_name,
+            new_source,
+            encode_samples(samples),
+            ts,
+            segment_id,
+        ),
+    )
+    if cur.rowcount != 1:
+        # 持锁后理论上不会发生（删除 / 改号都被写锁挡住），作为防御：
+        # 不允许“更新了 0 行却继续重算并报成功”。
+        raise NotFoundError(f"找不到段 #{segment_id}")
+
+    # 只重算“实际旧范围 ∪ 实际新范围”各自相交的窗；
+    # 旧位置因此变残缺的窗会在同一事务里 DELETE 谱记录。
+    report = reindex_ranges(conn, [old_range, new_range])
+    row = conn.execute(
+        "SELECT * FROM segment WHERE id = ?", (segment_id,)
+    ).fetchone()
+    if row is None:  # 防御：同一事务内刚 UPDATE 过，不应为 None
+        raise NotFoundError(f"找不到段 #{segment_id}")
+    return segment_to_dict(row), report
+
+
 def replace_segment(
     conn: sqlite3.Connection,
     segment_id: int,
@@ -329,53 +396,31 @@ def replace_segment(
     name: str | None = None,
     source_file: str | None = None,
 ) -> tuple[dict, ReindexReport]:
-    """整段换报：可用新 CSV 整体替换，并允许改变起始样点 / 长度。
+    """按段号整段换报：可用新 CSV 整体替换，并允许改变起始样点 / 长度。
 
-    增量窗集合 = 旧段范围与新段范围各自相交窗的并集。
+    旧范围以 IMMEDIATE 写事务内读到的该段**当时实际范围**为准；
+    增量窗集合 = 实际旧范围与新范围各自相交窗的并集。
+    段在等待写锁期间被其他操作撤下时，本笔报 404，不做任何写入。
     """
-    samples = np.asarray(samples, dtype=np.float64)
-    if samples.ndim != 1 or samples.size == 0:
-        raise ValidationError("采样数据必须是非空一维数组")
-    new_n = int(samples.size)
+    samples = _as_nonempty_1d(samples)
 
-    with conn:
+    with immediate_transaction(conn):
         old = get_segment_or_404(conn, segment_id)
-        old_start = int(old["start_sample"])
-        old_n = int(old["n_samples"])
-        old_range = (old_start, old_start + old_n)
-
-        new_start = old_start if start_sample is None else _validate_start(start_sample)
-        _raise_if_overlap(conn, new_start, new_n, exclude_id=int(segment_id))
-        new_range = (new_start, new_start + new_n)
-
-        ts = now_iso()
-        new_name = name if name is not None else old["name"]
-        new_source = source_file if source_file is not None else old["source_file"]
-
-        conn.execute(
-            """
-            UPDATE segment
-               SET start_sample = ?, n_samples = ?, name = ?, source_file = ?,
-                   samples = ?, updated_at = ?
-             WHERE id = ?
-            """,
-            (
-                new_start,
-                new_n,
-                new_name,
-                new_source,
-                encode_samples(samples),
-                ts,
-                int(segment_id),
-            ),
+        new_start = (
+            int(old["start_sample"])
+            if start_sample is None
+            else _validate_start(start_sample)
+        )
+        seg, report = _replace_segment_locked(
+            conn,
+            old,
+            samples,
+            new_start=new_start,
+            name=name,
+            source_file=source_file,
         )
 
-        report = reindex_ranges(conn, [old_range, new_range])
-        row = conn.execute(
-            "SELECT * FROM segment WHERE id = ?", (int(segment_id),)
-        ).fetchone()
-
-    return segment_to_dict(row), report
+    return seg, report
 
 
 def replace_segment_by_start(
@@ -384,33 +429,66 @@ def replace_segment_by_start(
     samples: np.ndarray,
     *,
     start_sample: int | None = None,
+    name: str | None = None,
+    source_file: str | None = None,
     **kwargs,
 ) -> tuple[dict, ReindexReport]:
     """以起始样点定位旧段的整段换报入口。
 
-    ``start_sample`` 若给出，表示换报后采用的新起点；不给则沿用定位起点。
+    定位 SELECT 与换报写入在**同一个 IMMEDIATE 事务**内：只认本笔生效前
+    仍位于 ``locate_start`` 的段。若该段已被并发的另一笔移走 / 撤下，
+    起点上没有段，一律 404——不会再凭事务外的旧定位把段写回旧起点。
+
+    ``start_sample`` 若给出，表示换报后采用的新起点；不给则沿用定位起点
+    （能在该起点找到段时，它必然等于该段当前实际起点）。
     """
     locate = _validate_start(locate_start)
-    old = find_segment_by_start(conn, locate)
-    if old is None:
-        raise NotFoundError(f"起始样点 {locate} 处没有可换报的段")
-    if start_sample is None:
-        start_sample = locate
-    return replace_segment(
-        conn, int(old["id"]), samples, start_sample=start_sample, **kwargs
-    )
+    samples = _as_nonempty_1d(samples)
+    if kwargs:
+        # 保持与旧签名 **kwargs 兼容：未知关键字不静默吞掉关键参数。
+        unexpected = ", ".join(sorted(kwargs))
+        raise ValidationError(f"不支持的换报参数：{unexpected}")
+
+    with immediate_transaction(conn):
+        old = find_segment_by_start(conn, locate)
+        if old is None:
+            raise NotFoundError(
+                f"起始样点 {locate} 处没有可换报的段"
+                "（该段在办理时已不在此起点，可能刚被其他记录员移走或撤下；"
+                "请刷新段清单，按段号或当前起点办理）"
+            )
+        # 锁内读到的行起点必然 == locate；不给新起点时就停留在该实际起点，
+        # 绝不把“定位用的旧起点”当成要写回的新起点。
+        new_start = locate if start_sample is None else _validate_start(start_sample)
+        seg, report = _replace_segment_locked(
+            conn,
+            old,
+            samples,
+            new_start=new_start,
+            name=name,
+            source_file=source_file,
+        )
+
+    return seg, report
 
 
 def delete_segment(
     conn: sqlite3.Connection, segment_id: int
 ) -> tuple[dict, ReindexReport]:
-    """撤段：删除段并把与其范围相交、因此变残缺的窗撤下。"""
-    with conn:
+    """撤段：删除段并把与其**当时实际范围**相交、因此变残缺的窗撤下。
+
+    定位与删除 / 重算在同一个 IMMEDIATE 事务内：与并发换报交错时，
+    后拿到锁的一笔会基于前一笔提交后的实际范围办理，不会漏掉新位置的窗谱。
+    段已被并发撤下时返回 404，且不改动任何窗谱。
+    """
+    with immediate_transaction(conn):
         old = get_segment_or_404(conn, segment_id)
         info = segment_to_dict(old)
         old_range = (info["start_sample"], info["end_sample_exclusive"])
 
-        conn.execute("DELETE FROM segment WHERE id = ?", (int(segment_id),))
+        cur = conn.execute("DELETE FROM segment WHERE id = ?", (int(segment_id),))
+        if cur.rowcount != 1:
+            raise NotFoundError(f"找不到段 #{segment_id}")
         report = reindex_ranges(conn, [old_range])
 
     return info, report
@@ -418,7 +496,7 @@ def delete_segment(
 
 def clear_all(conn: sqlite3.Connection) -> None:
     """清空全部段与窗谱（示例重置时使用）。"""
-    with conn:
+    with immediate_transaction(conn):
         conn.execute("DELETE FROM window_spectrum")
         conn.execute("DELETE FROM segment")
 

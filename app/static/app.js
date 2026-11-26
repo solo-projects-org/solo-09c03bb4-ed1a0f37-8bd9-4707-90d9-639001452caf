@@ -32,6 +32,7 @@ async function api(path, options = {}) {
     : { raw: await resp.text() };
   if (!resp.ok) {
     const err = new Error(data.error || `请求失败 HTTP ${resp.status}`);
+    err.status = resp.status;
     err.data = data;
     throw err;
   }
@@ -112,8 +113,13 @@ $("#segments-body").addEventListener("click", async (ev) => {
       const r = await api(`/api/segments/${id}`, { method: "DELETE" });
       await afterMutation(`已撤段 #${id}；重算 ${r.reindex.considered_count} 窗，撤下 ${r.reindex.withdrawn_count} 窗。`);
     } catch (e) {
-      window.alert(e.message);
-      btn.disabled = false;
+      if (e.status === 404) {
+        window.alert(`段 #${id} 在撤段办理时已不存在，可能刚被另一位记录员撤下；段清单即将刷新。`);
+        await refreshOverview().catch(() => {});
+      } else {
+        window.alert(e.message);
+        btn.disabled = false;
+      }
     }
   } else if (btn.dataset.action === "replace") {
     openReplaceModal(seg);
@@ -257,7 +263,17 @@ $("#replace-form").addEventListener("submit", async (ev) => {
       `入库 ${r.reindex.stored_count}，撤下 ${r.reindex.withdrawn_count}。`
     );
   } catch (e) {
-    setMsg(msg, "换报失败，旧状态保持不变：" + e.message, "err");
+    if (e.status === 404) {
+      // 办理时该段 / 原起点已不存在（被另一位记录员移走或撤下）：
+      // 不要带着陈旧弹层继续提交，关掉并按库内最新状态重绘。
+      closeReplaceModal();
+      window.alert("换报对象在办理时已不存在（可能刚被另一位记录员移走或撤下）；段清单即将刷新，请按当前段号 / 起点重新办理。");
+      await refreshOverview().catch(() => {});
+    } else if (e.status === 409) {
+      setMsg(msg, "新区间与其他段重叠，已拒收且旧状态不变：" + e.message, "err");
+    } else {
+      setMsg(msg, "换报失败，旧状态保持不变：" + e.message, "err");
+    }
   } finally {
     btn.disabled = false;
   }

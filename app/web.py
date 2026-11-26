@@ -58,6 +58,26 @@ def handle_csv_error(exc: CsvParseError):
     return jsonify({"error": str(exc)}), 400
 
 
+@bp.errorhandler(sqlite3.OperationalError)
+def handle_sqlite_operational(exc: sqlite3.OperationalError):
+    # BEGIN IMMEDIATE 等待写锁超过 busy_timeout 才会到这里；事务未生效 / 已回滚。
+    message = str(exc).lower()
+    if "locked" in message or "busy" in message:
+        return (
+            jsonify(
+                {
+                    "error": "数据库正忙：另一位记录员的换报 / 撤段尚未提交，请稍后重试",
+                    "details": {"retryable": True},
+                }
+            ),
+            503,
+        )
+    traceback.print_exc()
+    if request.path.startswith("/api/"):
+        return jsonify({"error": f"数据库操作失败：{exc}"}), 500
+    return ("Internal Server Error", 500)
+
+
 @bp.errorhandler(404)
 def handle_404(exc):  # noqa: ANN001
     if request.path.startswith("/api/"):
